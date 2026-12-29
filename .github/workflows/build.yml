@@ -1,0 +1,265 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Generate Entire Android Project
+        run: |
+          python3 - << 'EOF'
+          import os
+
+          os.makedirs("app/src/main/java/com/example/mypersonalvpn", exist_ok=True)
+
+          with open("gradle.properties", "w") as f:
+              f.write("android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\n")
+
+          with open("settings.gradle.kts", "w") as f:
+              f.write('''pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MyPersonalVPN"
+          include(":app")
+          ''')
+
+          with open("build.gradle.kts", "w") as f:
+              f.write('''plugins {
+              id("com.android.application") version "8.2.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+          }
+          ''')
+
+          with open("app/build.gradle.kts", "w") as f:
+              f.write('''plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.mypersonalvpn"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.mypersonalvpn"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  isCoreLibraryDesugaringEnabled = true
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+              implementation("androidx.core:core-ktx:1.12.0")
+              implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("com.google.android.material:material:1.11.0")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
+              implementation("com.wireguard.android:tunnel:1.0.20230706")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+          }
+          ''')
+
+          ns = "http" + "://https://android.com"
+          manifest = f'''<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="{ns}">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="MyPersonalVPN"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.MaterialComponents.DayNight.DarkActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name="com.wireguard.android.backend.GoBackend$VpnService"
+                      android:permission="android.permission.BIND_VPN_SERVICE"
+                      android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+
+              </application>
+          </manifest>
+          '''
+          with open("app/src/main/AndroidManifest.xml", "w") as f:
+              f.write(manifest)
+
+          srv_url = "https" + "://https://githubusercontent.com"
+          kt_code = f'''package com.example.mypersonalvpn
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.*
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.lifecycle.lifecycleScope
+          import com.wireguard.android.backend.GoBackend
+          import com.wireguard.android.backend.Tunnel
+          import com.wireguard.config.Config
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import org.json.JSONArray
+          import java.io.BufferedReader
+          import java.io.StringReader
+
+          data class VpnServer(
+              val country: String,
+              val privateKey: String,
+              val address: String,
+              val dns: String,
+              val publicKey: String,
+              val endpoint: String
+          )
+
+          class MainActivity : AppCompatActivity() {{
+
+              private val SERVERS_URL = "{srv_url}"
+
+              private lateinit var backend: GoBackend
+              private var tunnel: WireGuardTunnel? = null
+              private var serverList = mutableListOf<VpnServer>()
+              private var isConnected = false
+
+              private lateinit var tvStatus: TextView
+              private lateinit var spinnerCountries: Spinner
+              private lateinit var btnConnect: Button
+
+              private val vpnPermissionLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) {{ result ->
+                  if (result.resultCode == Activity.RESULT_OK) {{
+                      connectToSelectedServer()
+                  }} else {{
+                      Toast.makeText(this, "يجب منح صلاحية الـ VPN للاتصال", Toast.LENGTH_SHORT).show()
+                  }}
+              }}
+
+              override fun onCreate(savedInstanceState: Bundle?) {{
+                  super.onCreate(savedInstanceState)
+
+                  val layout = LinearLayout(this).apply {{
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(60, 60, 60, 60)
+                  }}
+
+                  tvStatus = TextView(this).apply {{
+                      text = "غير متصل"
+                      textSize = 22f
+                      gravity = Gravity.CENTER
+                      setPadding(0, 0, 0, 60)
+                  }}
+
+                  spinnerCountries = Spinner(this).apply {{
+                      setPadding(0, 0, 0, 60)
+                  }}
+
+                  btnConnect = Button(this).apply {{
+                      text = "اتصال"
+                      textSize = 18f
+                      setBackgroundColor(Color.parseColor("#2196F3"))
+                      setTextColor(Color.WHITE)
+                  }}
+
+                  val btnRefresh = Button(this).apply {{
+                      text = "تحديث قائمة الدول"
+                      textSize = 14f
+                  }}
+
+                  layout.addView(tvStatus)
+                  layout.addView(spinnerCountries)
+                  layout.addView(btnConnect)
+                  layout.addView(btnRefresh)
+                  setContentView(layout)
+
+                  backend = GoBackend(this)
+                  tunnel = WireGuardTunnel()
+
+                  fetchServers()
+
+                  btnConnect.setOnClickListener {{
+                      if (isConnected) disconnectVpn() else prepareAndConnect()
+                  }}
+
+                  btnRefresh.setOnClickListener {{
+                      fetchServers()
+                  }}
+              }}
+
+              private fun fetchServers() {{
+                  tvStatus.text = "جاري تحميل الدول..."
+                  lifecycleScope.launch(Dispatchers.IO) {{
+                      try {{
+                          val client = OkHttpClient()
+                          val request = Request.Builder().url(SERVERS_URL).build()
+                          val response = client.newCall(request).execute()
+                          val jsonString = response.body?.string() ?: "[]"
+                          val jsonArray = JSONArray(jsonString)
+
+                          serverList.clear()
+                          val countryNames = mutableListOf<String>()
+
+                          for (i in 0 until jsonArray.length()) {{
+                              val obj = jsonArray.getJSONObject(i)
+                              val server = VpnServer(
+                                  country = obj.getString("country"),
+                                  privateKey = obj.getString("privateKey"),
+                                  address = obj.getString("address"),
+                                  dns = obj.getString("dns"),
+                                  publicKey = obj.getString("publicKey"),
